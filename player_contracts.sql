@@ -115,6 +115,71 @@ CREATE TABLE IF NOT EXISTS newapi.player_contract_scrape_status (
 CREATE INDEX IF NOT EXISTS idx_player_contract_scrape_status_status
     ON newapi.player_contract_scrape_status (source, status);
 
+-- Per-player state for the resumable contract ETL (NHLScraper.py nhl_scraper/puckpedia_etl.py).
+-- status: ok | incomplete | no_contracts | not_found | identity_mismatch | failed | blocked
+ALTER TABLE newapi.player_contract_scrape_status
+    ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS last_success_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS last_run_id BIGINT,
+    ADD COLUMN IF NOT EXISTS contracts_found INTEGER,
+    ADD COLUMN IF NOT EXISTS seasons_found INTEGER,
+    ADD COLUMN IF NOT EXISTS latest_end_season TEXT,
+    ADD COLUMN IF NOT EXISTS checked_for_season TEXT,
+    ADD COLUMN IF NOT EXISTS is_complete BOOLEAN,
+    ADD COLUMN IF NOT EXISTS missing_fields TEXT[],
+    ADD COLUMN IF NOT EXISTS identity_check TEXT,
+    ADD COLUMN IF NOT EXISTS source_birth_date DATE,
+    ADD COLUMN IF NOT EXISTS source_team TEXT,
+    ADD COLUMN IF NOT EXISTS source_ep_id TEXT;
+
+CREATE TABLE IF NOT EXISTS newapi.player_contract_etl_runs (
+    run_id BIGSERIAL PRIMARY KEY,
+    source TEXT NOT NULL DEFAULT 'puckpedia',
+    target_season TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running', -- running | completed | partial | aborted
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    heartbeat_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    players_planned INTEGER,
+    players_attempted INTEGER NOT NULL DEFAULT 0,
+    players_ok INTEGER NOT NULL DEFAULT 0,
+    players_failed INTEGER NOT NULL DEFAULT 0,
+    players_remaining INTEGER,
+    status_counts JSONB NOT NULL DEFAULT '{}'::jsonb,
+    contracts_upserted INTEGER NOT NULL DEFAULT 0,
+    contracts_deleted INTEGER NOT NULL DEFAULT 0,
+    seasons_upserted INTEGER NOT NULL DEFAULT 0,
+    options JSONB,
+    error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_contract_etl_runs_status
+    ON newapi.player_contract_etl_runs (source, status, started_at DESC);
+
+-- Players scraped before state tracking existed: record them as seen so brand-new
+-- players are scraped first. checked_for_season stays NULL, so each still gets one
+-- re-check in the current season sweep (which also refreshes the old-style contract ids).
+INSERT INTO newapi.player_contract_scrape_status (
+    "playerId", source, source_slug, status, last_attempted_at, last_success_at,
+    contracts_found, latest_end_season
+)
+SELECT
+    c."playerId",
+    'puckpedia',
+    ext.source_slug,
+    'ok',
+    MAX(c.scraped_at),
+    MAX(c.scraped_at),
+    COUNT(*),
+    MAX(c.end_season)
+FROM newapi.player_contracts c
+LEFT JOIN newapi.player_external_ids ext
+    ON ext."playerId" = c."playerId" AND ext.source = 'puckpedia'
+WHERE c.source = 'puckpedia'
+GROUP BY c."playerId", ext.source_slug
+ON CONFLICT ("playerId", source) DO NOTHING;
+
 CREATE OR REPLACE FUNCTION newapi.is_nullish_text(value TEXT)
 RETURNS BOOLEAN
 LANGUAGE SQL
@@ -547,5 +612,28 @@ SELECT
 FROM newapi.player_contracts_etl_log
 ORDER BY run_timestamp DESC;
 
--- Execute the sync AFTER you've loaded staging1.player_contracts and staging1.player_contract_seasons
-CALL sync_player_contracts_from_staging();
+-- How far the contract ETL has got: one row per status, and how many were checked this season.
+CREATE OR REPLACE VIEW newapi.player_contract_scrape_summary AS
+WITH latest AS (
+    SELECT source, MAX(checked_for_season) AS season
+    FROM newapi.player_contract_scrape_status
+    GROUP BY source
+)
+SELECT
+    st.source,
+    st.status,
+    COUNT(*) AS players,
+    COUNT(*) FILTER (WHERE st.is_complete) AS complete,
+    COUNT(*) FILTER (WHERE st.is_complete IS FALSE) AS incomplete,
+    latest.season AS latest_checked_season,
+    COUNT(*) FILTER (WHERE st.checked_for_season = latest.season) AS checked_latest_season,
+    MAX(st.last_attempted_at) AS last_attempted_at,
+    MAX(st.last_success_at) AS last_success_at
+FROM newapi.player_contract_scrape_status st
+JOIN latest ON latest.source = st.source
+GROUP BY st.source, st.status, latest.season;
+
+-- The resumable ETL in NHLScraper.py writes newapi directly, batch by batch, and no
+-- longer uses staging1. The legacy staging sync is kept for manual use only:
+--   CALL sync_player_contracts_from_staging();
+-- Do not run it against old staging rows: they carry the old position-based contract ids.
