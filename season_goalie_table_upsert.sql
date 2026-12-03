@@ -93,7 +93,9 @@ CREATE TABLE IF NOT EXISTS newapi.season_goalie_etl_log (
 -- Create index for querying recent runs
 CREATE INDEX IF NOT EXISTS idx_season_goalie_etl_log_timestamp ON newapi.season_goalie_etl_log(run_timestamp);
 
--- Function to generate a hash of the important season_goalie data fields
+-- Function to generate a hash of the important season_goalie data fields.
+-- A plain SQL function so it can be inlined into the set-based upsert below.
+-- Keep the output byte-for-byte the same as stored data_hash values.
 CREATE OR REPLACE FUNCTION generate_season_goalie_data_hash(
     p_games_played DOUBLE PRECISION,
     p_goals_against DOUBLE PRECISION,
@@ -111,8 +113,7 @@ CREATE OR REPLACE FUNCTION generate_season_goalie_data_hash(
     p_ot_losses DOUBLE PRECISION,
     p_time_on_ice TEXT
 ) RETURNS TEXT AS $$
-BEGIN
-    RETURN md5(
+    SELECT md5(
         COALESCE(p_games_played::TEXT, '') || '|' ||
         COALESCE(p_goals_against::TEXT, '') || '|' ||
         COALESCE(p_goals_against_avg::TEXT, '') || '|' ||
@@ -128,14 +129,17 @@ BEGIN
         COALESCE(p_shots_against::TEXT, '') || '|' ||
         COALESCE(p_ot_losses::TEXT, '') || '|' ||
         COALESCE(p_time_on_ice, '')
-    );
-END;
-$$ LANGUAGE plpgsql;
+    )
+$$ LANGUAGE sql IMMUTABLE;
 
 -- Upsert landing or club-stats rows into newapi.season_goalie.
 -- One row per key, updated in place. A NULL coming in keeps the stored value
 -- instead of wiping it, so the two sources can't overwrite each other's
 -- fields. Only the old rows from before this change have is_active = FALSE.
+--
+-- Set-based, like insert_season_skaters_from_staging_with_logging: a handful
+-- of statements over the whole batch instead of several queries per staging
+-- row, and only rows whose values change are written.
 CREATE OR REPLACE FUNCTION insert_season_goalies_from_staging_with_logging()
 RETURNS TABLE(
     total_processed INTEGER,
@@ -151,17 +155,12 @@ DECLARE
     updated_count INTEGER := 0;
     unchanged_count INTEGER := 0;
     occurrence_count INTEGER := 0;
-    rec RECORD;
-    matching_record RECORD;
-    new_hash TEXT;
-    next_occurrence INTEGER;
-    found_match BOOLEAN;
+    batch_count INTEGER := 0;
     start_time TIMESTAMP;
-    end_time TIMESTAMP;
     duration INTERVAL;
 BEGIN
     start_time := clock_timestamp();
-    
+
     -- Ensure missing columns exist in staging
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamCommonName.cs" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamCommonName.de" TEXT;
@@ -170,13 +169,13 @@ BEGIN
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamCommonName.sk" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamCommonName.sv" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamCommonName.fr" TEXT;
-    
+
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamName.cs" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamName.de" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamName.fi" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamName.sk" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamName.sv" TEXT;
-    
+
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamPlaceNameWithPreposition.cs" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamPlaceNameWithPreposition.es" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamPlaceNameWithPreposition.fi" TEXT;
@@ -184,18 +183,192 @@ BEGIN
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamPlaceNameWithPreposition.sv" TEXT;
     ALTER TABLE staging1.season_goalie ADD COLUMN IF NOT EXISTS "teamPlaceNameWithPreposition.fr" TEXT;
 
-    -- Loop through each record in staging.
-    -- Keys: NULLIF+TRIM then ::double precision::bigint so '' and '2024.0'
-    -- do not abort the batch. Skip rows whose required keys are unusable.
-    FOR rec IN 
-        SELECT 
+    DROP TABLE IF EXISTS pg_temp._sg_src;
+
+    -- 1. The batch, with keys and stats cast once. Call-up scrapes rebuild
+    --    staging1.season_goalie with mixed bigint/text/float types. Keys:
+    --    NULLIF+TRIM then ::double precision::bigint so '' and '2024.0' do not
+    --    abort the batch; rows whose required keys are unusable are skipped.
+    --    One row per key: if staging repeats a key, the last one loaded wins.
+    CREATE TEMP TABLE _sg_src ON COMMIT DROP AS
+    SELECT DISTINCT ON ("playerId", season, sequence, "teamName.default", "gameTypeId", "leagueAbbrev")
+        s.*
+    FROM (
+        SELECT
+            ctid AS src_ctid,
             NULLIF(TRIM("playerId"::text), '')::double precision::bigint AS "playerId",
             NULLIF(TRIM("gameTypeId"::text), '')::double precision::bigint AS "gameTypeId",
-            "gamesPlayed", "goalsAgainst", "goalsAgainstAvg",
-            "leagueAbbrev", losses,
             NULLIF(TRIM(season::text), '')::double precision::bigint AS season,
             NULLIF(TRIM(sequence::text), '')::double precision::bigint AS sequence,
-            shutouts, ties, "timeOnIce",
+            "teamName.default"::text AS "teamName.default",
+            "leagueAbbrev"::text AS "leagueAbbrev",
+            "gamesPlayed"::double precision AS "gamesPlayed",
+            "goalsAgainst"::double precision AS "goalsAgainst",
+            "goalsAgainstAvg"::double precision AS "goalsAgainstAvg",
+            losses::double precision AS losses,
+            shutouts::double precision AS shutouts,
+            ties::double precision AS ties,
+            wins::double precision AS wins,
+            assists::double precision AS assists,
+            "gamesStarted"::double precision AS "gamesStarted",
+            goals::double precision AS goals,
+            pim::double precision AS pim,
+            "savePctg"::double precision AS "savePctg",
+            "shotsAgainst"::double precision AS "shotsAgainst",
+            "otLosses"::double precision AS "otLosses",
+            "timeOnIce"::text AS "timeOnIce",
+            "teamCommonName.default"::text AS "teamCommonName.default",
+            "teamName.fr"::text AS "teamName.fr",
+            "teamPlaceNameWithPreposition.default"::text AS "teamPlaceNameWithPreposition.default",
+            "teamPlaceNameWithPreposition.fr"::text AS "teamPlaceNameWithPreposition.fr",
+            "teamCommonName.cs"::text AS "teamCommonName.cs",
+            "teamCommonName.de"::text AS "teamCommonName.de",
+            "teamCommonName.es"::text AS "teamCommonName.es",
+            "teamCommonName.fi"::text AS "teamCommonName.fi",
+            "teamCommonName.sk"::text AS "teamCommonName.sk",
+            "teamCommonName.sv"::text AS "teamCommonName.sv",
+            "teamName.cs"::text AS "teamName.cs",
+            "teamName.de"::text AS "teamName.de",
+            "teamName.fi"::text AS "teamName.fi",
+            "teamName.sk"::text AS "teamName.sk",
+            "teamName.sv"::text AS "teamName.sv",
+            "teamCommonName.fr"::text AS "teamCommonName.fr",
+            "teamPlaceNameWithPreposition.cs"::text AS "teamPlaceNameWithPreposition.cs",
+            "teamPlaceNameWithPreposition.es"::text AS "teamPlaceNameWithPreposition.es",
+            "teamPlaceNameWithPreposition.fi"::text AS "teamPlaceNameWithPreposition.fi",
+            "teamPlaceNameWithPreposition.sk"::text AS "teamPlaceNameWithPreposition.sk",
+            "teamPlaceNameWithPreposition.sv"::text AS "teamPlaceNameWithPreposition.sv"
+        FROM staging1.season_goalie
+        WHERE NULLIF(TRIM("playerId"::text), '') IS NOT NULL
+          AND NULLIF(TRIM("gameTypeId"::text), '') IS NOT NULL
+          AND NULLIF(TRIM(season::text), '') IS NOT NULL
+          AND NULLIF(TRIM(sequence::text), '') IS NOT NULL
+    ) s
+    ORDER BY "playerId", season, sequence, "teamName.default", "gameTypeId", "leagueAbbrev", src_ctid DESC;
+
+    SELECT count(*) INTO rows_processed FROM staging1.season_goalie
+    WHERE NULLIF(TRIM("playerId"::text), '') IS NOT NULL
+      AND NULLIF(TRIM("gameTypeId"::text), '') IS NOT NULL
+      AND NULLIF(TRIM(season::text), '') IS NOT NULL
+      AND NULLIF(TRIM(sequence::text), '') IS NOT NULL;
+    SELECT count(*) INTO batch_count FROM _sg_src;
+
+    CREATE INDEX ON _sg_src ("playerId", season, sequence, "teamName.default", "gameTypeId", "leagueAbbrev");
+    ANALYZE _sg_src;
+
+    -- 2. Same team under another sequence: give that row this batch's number
+    --    instead of adding a second row for the same stint, unless the batch
+    --    also has the row's own sequence (see season_skater).
+    WITH unmatched AS (
+        SELECT s."playerId", s.season, s.sequence, s."teamName.default", s."gameTypeId", s."leagueAbbrev",
+               row_number() OVER (PARTITION BY s."playerId", s.season, s."teamName.default", s."gameTypeId", s."leagueAbbrev"
+                                  ORDER BY s.sequence) AS rn
+        FROM _sg_src s
+        WHERE NOT EXISTS (
+            SELECT 1 FROM newapi.season_goalie t
+            WHERE t."playerId" = s."playerId" AND t.season = s.season AND t.sequence = s.sequence
+              AND t."teamName.default" = s."teamName.default" AND t."gameTypeId" = s."gameTypeId"
+              AND t."leagueAbbrev" = s."leagueAbbrev" AND t.is_active = TRUE
+        )
+    ),
+    free AS (
+        SELECT t.id, t."playerId", t.season, t."teamName.default", t."gameTypeId", t."leagueAbbrev",
+               row_number() OVER (PARTITION BY t."playerId", t.season, t."teamName.default", t."gameTypeId", t."leagueAbbrev"
+                                  ORDER BY t.sequence) AS rn
+        FROM newapi.season_goalie t
+        WHERE t.is_active = TRUE
+          AND EXISTS (
+              SELECT 1 FROM unmatched u
+              WHERE u."playerId" = t."playerId" AND u.season = t.season AND u."teamName.default" = t."teamName.default"
+                AND u."gameTypeId" = t."gameTypeId" AND u."leagueAbbrev" = t."leagueAbbrev"
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM _sg_src s
+              WHERE s."playerId" = t."playerId" AND s.season = t.season AND s.sequence = t.sequence
+              AND s."teamName.default" = t."teamName.default" AND s."gameTypeId" = t."gameTypeId"
+              AND s."leagueAbbrev" = t."leagueAbbrev"
+          )
+    )
+    UPDATE newapi.season_goalie t
+    SET sequence = u.sequence, updated_at = CURRENT_TIMESTAMP
+    FROM unmatched u
+    JOIN free f
+      ON f."playerId" = u."playerId" AND f.season = u.season AND f."teamName.default" = u."teamName.default"
+     AND f."gameTypeId" = u."gameTypeId" AND f."leagueAbbrev" = u."leagueAbbrev" AND f.rn = u.rn
+    WHERE t.id = f.id;
+
+    -- 3. Merge into each batch row's active row: the incoming value, or the
+    --    stored one when the incoming value is NULL. Only rows the merge would
+    --    change are written, decided by comparing values rather than data_hash
+    --    (see season_skater); data_hash is recomputed for every row written.
+    UPDATE newapi.season_goalie t SET
+        "gamesPlayed" = COALESCE(s."gamesPlayed", t."gamesPlayed"),
+        "goalsAgainst" = COALESCE(s."goalsAgainst", t."goalsAgainst"),
+        "goalsAgainstAvg" = COALESCE(s."goalsAgainstAvg", t."goalsAgainstAvg"),
+        losses = COALESCE(s.losses, t.losses),
+        shutouts = COALESCE(s.shutouts, t.shutouts),
+        ties = COALESCE(s.ties, t.ties),
+        wins = COALESCE(s.wins, t.wins),
+        assists = COALESCE(s.assists, t.assists),
+        "gamesStarted" = COALESCE(s."gamesStarted", t."gamesStarted"),
+        goals = COALESCE(s.goals, t.goals),
+        pim = COALESCE(s.pim, t.pim),
+        "savePctg" = COALESCE(s."savePctg", t."savePctg"),
+        "shotsAgainst" = COALESCE(s."shotsAgainst", t."shotsAgainst"),
+        "otLosses" = COALESCE(s."otLosses", t."otLosses"),
+        "timeOnIce" = COALESCE(NULLIF(TRIM(s."timeOnIce"), ''), t."timeOnIce"),
+        "teamCommonName.default" = COALESCE(s."teamCommonName.default", t."teamCommonName.default"),
+        "teamPlaceNameWithPreposition.default" = COALESCE(s."teamPlaceNameWithPreposition.default", t."teamPlaceNameWithPreposition.default"),
+        data_hash = generate_season_goalie_data_hash(
+            COALESCE(s."gamesPlayed", t."gamesPlayed"),
+            COALESCE(s."goalsAgainst", t."goalsAgainst"),
+            COALESCE(s."goalsAgainstAvg", t."goalsAgainstAvg"),
+            COALESCE(s.losses, t.losses),
+            COALESCE(s.shutouts, t.shutouts),
+            COALESCE(s.ties, t.ties),
+            COALESCE(s.wins, t.wins),
+            COALESCE(s.assists, t.assists),
+            COALESCE(s."gamesStarted", t."gamesStarted"),
+            COALESCE(s.goals, t.goals),
+            COALESCE(s.pim, t.pim),
+            COALESCE(s."savePctg", t."savePctg"),
+            COALESCE(s."shotsAgainst", t."shotsAgainst"),
+            COALESCE(s."otLosses", t."otLosses"),
+            COALESCE(NULLIF(TRIM(s."timeOnIce"), ''), t."timeOnIce")
+        ),
+        updated_at = CURRENT_TIMESTAMP
+    FROM _sg_src s
+    WHERE t."playerId" = s."playerId" AND t.season = s.season AND t.sequence = s.sequence
+              AND t."teamName.default" = s."teamName.default" AND t."gameTypeId" = s."gameTypeId"
+              AND t."leagueAbbrev" = s."leagueAbbrev" AND t.is_active = TRUE
+      AND (
+           COALESCE(s."gamesPlayed", t."gamesPlayed") IS DISTINCT FROM t."gamesPlayed"
+        OR COALESCE(s."goalsAgainst", t."goalsAgainst") IS DISTINCT FROM t."goalsAgainst"
+        OR COALESCE(s."goalsAgainstAvg", t."goalsAgainstAvg") IS DISTINCT FROM t."goalsAgainstAvg"
+        OR COALESCE(s.losses, t.losses) IS DISTINCT FROM t.losses
+        OR COALESCE(s.shutouts, t.shutouts) IS DISTINCT FROM t.shutouts
+        OR COALESCE(s.ties, t.ties) IS DISTINCT FROM t.ties
+        OR COALESCE(s.wins, t.wins) IS DISTINCT FROM t.wins
+        OR COALESCE(s.assists, t.assists) IS DISTINCT FROM t.assists
+        OR COALESCE(s."gamesStarted", t."gamesStarted") IS DISTINCT FROM t."gamesStarted"
+        OR COALESCE(s.goals, t.goals) IS DISTINCT FROM t.goals
+        OR COALESCE(s.pim, t.pim) IS DISTINCT FROM t.pim
+        OR COALESCE(s."savePctg", t."savePctg") IS DISTINCT FROM t."savePctg"
+        OR COALESCE(s."shotsAgainst", t."shotsAgainst") IS DISTINCT FROM t."shotsAgainst"
+        OR COALESCE(s."otLosses", t."otLosses") IS DISTINCT FROM t."otLosses"
+        OR COALESCE(NULLIF(TRIM(s."timeOnIce"), ''), t."timeOnIce") IS DISTINCT FROM t."timeOnIce"
+        OR COALESCE(s."teamCommonName.default", t."teamCommonName.default") IS DISTINCT FROM t."teamCommonName.default"
+        OR COALESCE(s."teamPlaceNameWithPreposition.default", t."teamPlaceNameWithPreposition.default") IS DISTINCT FROM t."teamPlaceNameWithPreposition.default"
+      );
+
+    GET DIAGNOSTICS updated_count = ROW_COUNT;
+
+    -- 4. No active row yet: insert one, numbered after any old inactive rows
+    --    for the same key.
+    WITH ins AS (
+        INSERT INTO newapi.season_goalie (
+            "playerId", "gameTypeId", "gamesPlayed", "goalsAgainst", "goalsAgainstAvg",
+            "leagueAbbrev", losses, season, sequence, shutouts, ties, "timeOnIce",
             wins, "teamName.default", assists, "gamesStarted", goals, pim, "savePctg",
             "shotsAgainst", "teamCommonName.default", "teamName.fr",
             "teamPlaceNameWithPreposition.default", "teamPlaceNameWithPreposition.fr",
@@ -204,199 +377,52 @@ BEGIN
             "teamName.cs", "teamName.de", "teamName.fi", "teamName.sk", "teamName.sv",
             "otLosses", "teamCommonName.fr", "teamPlaceNameWithPreposition.cs",
             "teamPlaceNameWithPreposition.es", "teamPlaceNameWithPreposition.fi",
-            "teamPlaceNameWithPreposition.sk", "teamPlaceNameWithPreposition.sv"
-        FROM staging1.season_goalie
-        WHERE NULLIF(TRIM("playerId"::text), '') IS NOT NULL
-          AND NULLIF(TRIM("gameTypeId"::text), '') IS NOT NULL
-          AND NULLIF(TRIM(season::text), '') IS NOT NULL
-          AND NULLIF(TRIM(sequence::text), '') IS NOT NULL
-    LOOP
-        -- Call-up scrapes rebuild staging1.season_goalie with mixed
-        -- bigint/text/float types, so every value is cast explicitly.
-        found_match := FALSE;
+            "teamPlaceNameWithPreposition.sk", "teamPlaceNameWithPreposition.sv",
+            occurrence_number, data_hash, is_active
+        )
+        SELECT
+            s."playerId", s."gameTypeId", s."gamesPlayed", s."goalsAgainst", s."goalsAgainstAvg", s."leagueAbbrev", s.losses, s.season, s.sequence, s.shutouts, s.ties, s."timeOnIce", s.wins, s."teamName.default", s.assists, s."gamesStarted", s.goals, s.pim, s."savePctg", s."shotsAgainst", s."teamCommonName.default", s."teamName.fr", s."teamPlaceNameWithPreposition.default", s."teamPlaceNameWithPreposition.fr", s."teamCommonName.cs", s."teamCommonName.de", s."teamCommonName.es", s."teamCommonName.fi", s."teamCommonName.sk", s."teamCommonName.sv", s."teamName.cs", s."teamName.de", s."teamName.fi", s."teamName.sk", s."teamName.sv", s."otLosses", s."teamCommonName.fr", s."teamPlaceNameWithPreposition.cs", s."teamPlaceNameWithPreposition.es", s."teamPlaceNameWithPreposition.fi", s."teamPlaceNameWithPreposition.sk", s."teamPlaceNameWithPreposition.sv",
+            COALESCE((
+                SELECT MAX(t.occurrence_number) FROM newapi.season_goalie t
+                WHERE t."playerId" = s."playerId" AND t.season = s.season AND t.sequence = s.sequence
+              AND t."teamName.default" = s."teamName.default" AND t."gameTypeId" = s."gameTypeId"
+              AND t."leagueAbbrev" = s."leagueAbbrev"
+            ), 0) + 1,
+            generate_season_goalie_data_hash(
+                s."gamesPlayed", s."goalsAgainst", s."goalsAgainstAvg", s.losses,
+                s.shutouts, s.ties, s.wins, s.assists, s."gamesStarted", s.goals,
+                s.pim, s."savePctg", s."shotsAgainst", s."otLosses", s."timeOnIce"
+            ),
+            TRUE
+        FROM _sg_src s
+        WHERE NOT EXISTS (
+            SELECT 1 FROM newapi.season_goalie t
+            WHERE t."playerId" = s."playerId" AND t.season = s.season AND t.sequence = s.sequence
+              AND t."teamName.default" = s."teamName.default" AND t."gameTypeId" = s."gameTypeId"
+              AND t."leagueAbbrev" = s."leagueAbbrev" AND t.is_active = TRUE
+        )
+        RETURNING occurrence_number
+    )
+    SELECT count(*) FILTER (WHERE occurrence_number = 1),
+           count(*) FILTER (WHERE occurrence_number > 1)
+    INTO new_count, occurrence_count
+    FROM ins;
 
-        -- The active row for this player/season/sequence/team/gameType/league.
-        SELECT * INTO matching_record FROM newapi.season_goalie
-        WHERE "playerId" = rec."playerId"
-        AND season = rec.season
-        AND sequence = rec.sequence
-        AND "teamName.default" = rec."teamName.default"
-        AND "gameTypeId" = rec."gameTypeId"
-        AND "leagueAbbrev" = rec."leagueAbbrev"
-        AND is_active = TRUE
-        LIMIT 1;
-        found_match := FOUND;
+    unchanged_count := batch_count - new_count - occurrence_count - updated_count;
 
-        -- Same team under another sequence: take this row's number instead of
-        -- adding a second row for the same stint (see season_skater).
-        IF NOT found_match THEN
-            SELECT sg.* INTO matching_record FROM newapi.season_goalie sg
-            WHERE sg."playerId" = rec."playerId"
-            AND sg.season = rec.season
-            AND sg."teamName.default" = rec."teamName.default"
-            AND sg."gameTypeId" = rec."gameTypeId"
-            AND sg."leagueAbbrev" = rec."leagueAbbrev"
-            AND sg.is_active = TRUE
-            AND NOT EXISTS (
-                SELECT 1 FROM staging1.season_goalie st
-                WHERE NULLIF(TRIM(st."playerId"::text), '')::double precision::bigint = sg."playerId"
-                AND NULLIF(TRIM(st.season::text), '')::double precision::bigint = sg.season
-                AND NULLIF(TRIM(st.sequence::text), '')::double precision::bigint = sg.sequence
-                AND NULLIF(TRIM(st."gameTypeId"::text), '')::double precision::bigint = sg."gameTypeId"
-                AND st."teamName.default" = sg."teamName.default"
-                AND st."leagueAbbrev" = sg."leagueAbbrev"
-            )
-            ORDER BY sg.sequence
-            LIMIT 1;
+    DROP TABLE IF EXISTS pg_temp._sg_src;
 
-            IF FOUND THEN
-                UPDATE newapi.season_goalie SET sequence = rec.sequence, updated_at = CURRENT_TIMESTAMP
-                WHERE id = matching_record.id;
-                matching_record.sequence := rec.sequence;
-                found_match := TRUE;
-            END IF;
-        END IF;
+    duration := clock_timestamp() - start_time;
 
-        IF found_match THEN
-
-            -- Hash the row as it will look after the merge: the incoming value,
-            -- or the stored one when the incoming value is NULL.
-            new_hash := generate_season_goalie_data_hash(
-                COALESCE(rec."gamesPlayed"::double precision, matching_record."gamesPlayed"),
-                COALESCE(rec."goalsAgainst"::double precision, matching_record."goalsAgainst"),
-                COALESCE(rec."goalsAgainstAvg"::double precision, matching_record."goalsAgainstAvg"),
-                COALESCE(rec.losses::double precision, matching_record.losses),
-                COALESCE(rec.shutouts::double precision, matching_record.shutouts),
-                COALESCE(rec.ties::double precision, matching_record.ties),
-                COALESCE(rec.wins::double precision, matching_record.wins),
-                COALESCE(rec.assists::double precision, matching_record.assists),
-                COALESCE(rec."gamesStarted"::double precision, matching_record."gamesStarted"),
-                COALESCE(rec.goals::double precision, matching_record.goals),
-                COALESCE(rec.pim::double precision, matching_record.pim),
-                COALESCE(rec."savePctg"::double precision, matching_record."savePctg"),
-                COALESCE(rec."shotsAgainst"::double precision, matching_record."shotsAgainst"),
-                COALESCE(rec."otLosses"::double precision, matching_record."otLosses"),
-                COALESCE(NULLIF(TRIM(rec."timeOnIce"::text), ''), matching_record."timeOnIce")
-            );
-
-            IF matching_record.data_hash IS NOT DISTINCT FROM new_hash THEN
-                unchanged_count := unchanged_count + 1;
-            ELSE
-                UPDATE newapi.season_goalie SET
-                    "gamesPlayed" = COALESCE(rec."gamesPlayed"::double precision, "gamesPlayed"),
-                    "goalsAgainst" = COALESCE(rec."goalsAgainst"::double precision, "goalsAgainst"),
-                    "goalsAgainstAvg" = COALESCE(rec."goalsAgainstAvg"::double precision, "goalsAgainstAvg"),
-                    losses = COALESCE(rec.losses::double precision, losses),
-                    shutouts = COALESCE(rec.shutouts::double precision, shutouts),
-                    ties = COALESCE(rec.ties::double precision, ties),
-                    wins = COALESCE(rec.wins::double precision, wins),
-                    assists = COALESCE(rec.assists::double precision, assists),
-                    "gamesStarted" = COALESCE(rec."gamesStarted"::double precision, "gamesStarted"),
-                    goals = COALESCE(rec.goals::double precision, goals),
-                    pim = COALESCE(rec.pim::double precision, pim),
-                    "savePctg" = COALESCE(rec."savePctg"::double precision, "savePctg"),
-                    "shotsAgainst" = COALESCE(rec."shotsAgainst"::double precision, "shotsAgainst"),
-                    "otLosses" = COALESCE(rec."otLosses"::double precision, "otLosses"),
-                    "timeOnIce" = COALESCE(NULLIF(TRIM(rec."timeOnIce"::text), ''), "timeOnIce"),
-                    "teamCommonName.default" = COALESCE(rec."teamCommonName.default", "teamCommonName.default"),
-                    "teamPlaceNameWithPreposition.default" = COALESCE(rec."teamPlaceNameWithPreposition.default", "teamPlaceNameWithPreposition.default"),
-                    data_hash = new_hash,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = matching_record.id;
-
-                updated_count := updated_count + 1;
-            END IF;
-        END IF;
-
-        -- No active row yet: insert one.
-        IF NOT found_match THEN
-            new_hash := generate_season_goalie_data_hash(
-                rec."gamesPlayed"::double precision,
-                rec."goalsAgainst"::double precision,
-                rec."goalsAgainstAvg"::double precision,
-                rec.losses::double precision,
-                rec.shutouts::double precision,
-                rec.ties::double precision,
-                rec.wins::double precision,
-                rec.assists::double precision,
-                rec."gamesStarted"::double precision,
-                rec.goals::double precision,
-                rec.pim::double precision,
-                rec."savePctg"::double precision,
-                rec."shotsAgainst"::double precision,
-                rec."otLosses"::double precision,
-                rec."timeOnIce"::text
-            );
-
-            -- Get the next occurrence number for this combination
-            SELECT COALESCE(MAX(occurrence_number), 0) + 1 INTO next_occurrence
-            FROM newapi.season_goalie 
-            WHERE "playerId" = rec."playerId"
-            AND season = rec.season
-            AND sequence = rec.sequence
-            AND "teamName.default" = rec."teamName.default"
-            AND "gameTypeId" = rec."gameTypeId"
-            AND "leagueAbbrev" = rec."leagueAbbrev";
-            
-            -- Insert new record with the next occurrence number (active by default)
-            INSERT INTO newapi.season_goalie (
-                "playerId", "gameTypeId", "gamesPlayed", "goalsAgainst", "goalsAgainstAvg",
-                "leagueAbbrev", losses, season, sequence, shutouts, ties, "timeOnIce",
-                wins, "teamName.default", assists, "gamesStarted", goals, pim, "savePctg",
-                "shotsAgainst", "teamCommonName.default", "teamName.fr",
-                "teamPlaceNameWithPreposition.default", "teamPlaceNameWithPreposition.fr",
-                "teamCommonName.cs", "teamCommonName.de", "teamCommonName.es",
-                "teamCommonName.fi", "teamCommonName.sk", "teamCommonName.sv",
-                "teamName.cs", "teamName.de", "teamName.fi", "teamName.sk", "teamName.sv",
-                "otLosses", "teamCommonName.fr", "teamPlaceNameWithPreposition.cs",
-                "teamPlaceNameWithPreposition.es", "teamPlaceNameWithPreposition.fi",
-                "teamPlaceNameWithPreposition.sk", "teamPlaceNameWithPreposition.sv",
-                occurrence_number, data_hash, is_active
-            ) VALUES (
-                rec."playerId", rec."gameTypeId",
-                rec."gamesPlayed"::double precision, rec."goalsAgainst"::double precision,
-                rec."goalsAgainstAvg"::double precision, rec."leagueAbbrev",
-                rec.losses::double precision, rec.season, rec.sequence,
-                rec.shutouts::double precision, rec.ties::double precision,
-                rec."timeOnIce"::text, rec.wins::double precision,
-                rec."teamName.default", rec.assists::double precision,
-                rec."gamesStarted"::double precision, rec.goals::double precision,
-                rec.pim::double precision, rec."savePctg"::double precision,
-                rec."shotsAgainst"::double precision, rec."teamCommonName.default",
-                rec."teamName.fr", rec."teamPlaceNameWithPreposition.default",
-                rec."teamPlaceNameWithPreposition.fr", rec."teamCommonName.cs",
-                rec."teamCommonName.de", rec."teamCommonName.es", rec."teamCommonName.fi",
-                rec."teamCommonName.sk", rec."teamCommonName.sv", rec."teamName.cs",
-                rec."teamName.de", rec."teamName.fi", rec."teamName.sk", rec."teamName.sv",
-                rec."otLosses"::double precision, rec."teamCommonName.fr",
-                rec."teamPlaceNameWithPreposition.cs",
-                rec."teamPlaceNameWithPreposition.es", rec."teamPlaceNameWithPreposition.fi",
-                rec."teamPlaceNameWithPreposition.sk", rec."teamPlaceNameWithPreposition.sv",
-                next_occurrence, new_hash, TRUE
-            );
-            
-            IF next_occurrence = 1 THEN
-                new_count := new_count + 1;
-            ELSE
-                occurrence_count := occurrence_count + 1;
-            END IF;
-        END IF;
-        
-        rows_processed := rows_processed + 1;
-    END LOOP;
-    
-    end_time := clock_timestamp();
-    duration := end_time - start_time;
-    
     -- Log the results
     INSERT INTO newapi.season_goalie_etl_log (
-        total_processed, new_records, updated_records, unchanged_records, 
+        total_processed, new_records, updated_records, unchanged_records,
         new_occurrences, run_duration
     ) VALUES (
-        rows_processed, new_count, updated_count, unchanged_count, 
+        rows_processed, new_count, updated_count, unchanged_count,
         occurrence_count, duration
     );
-    
+
     RETURN QUERY SELECT rows_processed, new_count, updated_count, unchanged_count, occurrence_count, duration;
 END;
 $$ LANGUAGE plpgsql;
